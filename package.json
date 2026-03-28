@@ -1,0 +1,58 @@
+{
+  "name": "universal-video-downloader",
+  "version": "0.4.0",
+  "private": true,
+  "description": "Universal video downloader for grabbing and saving videos from supported websites",
+  "main": "electron/main.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node server.js",
+    "electron": "electron .",
+    "dist:mac": "electron-builder --mac dmg",
+    "dist:mac:unsigned": "CSC_IDENTITY_AUTO_DISCOVERY=false electron-builder --mac dmg",
+    "rebuild:native:electron": "node scripts/rebuild-native.mjs",
+    "rebuild:native:node": "npm rebuild better-sqlite3",
+    "electron:sqlite": "npm run rebuild:native:electron && npm run electron"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "better-sqlite3": "12.6.2"
+  },
+  "devDependencies": {
+    "electron": "40.8.0",
+    "electron-builder": "^26.8.1"
+  },
+  "build": {
+    "appId": "com.yourname.universalvideodownloader",
+    "productName": "Universal Video Downloader",
+    "artifactName": "${productName}-${version}-${arch}.${ext}",
+    "directories": {
+      "buildResources": "build"
+    },
+    "files": [
+      "server.js",
+      "public/**/*",
+      "electron/**/*",
+      "package.json"
+    ],
+    "asarUnpack": [
+      "node_modules/better-sqlite3/**/*"
+    ],
+    "mac": {
+      "target": [
+        "dmg"
+      ],
+      "category": "public.app-category.utilities",
+      "icon": "build/icon.icns",
+      "hardenedRuntime": true,
+      "gatekeeperAssess": false,
+      "entitlements": "build/entitlements.mac.plist",
+      "entitlementsInherit": "build/entitlements.mac.plist"
+    },
+    "dmg": {
+      "icon": "build/icon.icns"
+    }
+  }
+}

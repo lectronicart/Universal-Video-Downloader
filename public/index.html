@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Universal Video Downloader</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <main class="container">
+      <section class="hero">
+        <p class="eyebrow">Batch-ready desktop workflow</p>
+        <div class="hero-head">
+          <h1>Universal Video Downloader</h1>
+          <div class="hero-pills" aria-hidden="true">
+            <span>Multi-URL analyze</span>
+            <span>Concurrent queue</span>
+            <span>Private-page support</span>
+          </div>
+        </div>
+        <p class="note">
+          Paste supported video page URLs, review detected streams, and queue downloads in batches. Use only for content you own or have permission to save.
+        </p>
+      </section>
+
+      <form id="analyze-form" class="card">
+        <label for="url">Video page URL(s)</label>
+        <textarea
+          id="url"
+          name="url"
+          rows="6"
+          placeholder="https://example.com/video-page&#10;https://example.com/another-video&#10;https://www.skool.com/..."
+          required
+        ></textarea>
+        <p class="field-note">Paste one URL per line. The app will analyze them together and let you queue downloads one by one or all at once.</p>
+        <section class="batch-hint">
+          <strong>Batch mode tip</strong>
+          <p>Mix public links and private pages in one pass. If some URLs need browser cookies or a manual retry, the app will keep successful results ready so you can still queue the rest immediately.</p>
+        </section>
+
+        <section class="auth-card">
+          <label class="auth-toggle" for="use-auth-cookies">
+            <input id="use-auth-cookies" type="checkbox" />
+            <span>Use logged-in browser cookies (required for private pages like skool.com)</span>
+          </label>
+
+          <div id="auth-fields" class="auth-fields" hidden>
+            <label for="auth-browser">Browser</label>
+            <select id="auth-browser" name="auth-browser">
+              <option value="chrome">Chrome</option>
+              <option value="chromium">Chromium</option>
+              <option value="brave">Brave</option>
+              <option value="edge">Edge</option>
+              <option value="firefox">Firefox</option>
+              <option value="safari">Safari</option>
+            </select>
+
+            <label for="auth-profile">Browser profile (optional, not used for Safari)</label>
+            <input id="auth-profile" name="auth-profile" type="text" placeholder="Profile 1" />
+          </div>
+        </section>
+
+        <button type="submit">Analyze URL</button>
+      </form>
+
+      <section id="status" class="status" aria-live="polite"></section>
+
+      <section class="content-section">
+        <div class="section-head">
+          <h2>Detected Videos</h2>
+          <button id="queue-all-btn" type="button" class="btn-secondary" hidden>Queue All Detected</button>
+        </div>
+        <section id="results" class="results"></section>
+      </section>
+
+      <section class="content-section">
+        <div class="section-head">
+          <h2>Download Queue & History</h2>
+          <button id="open-downloads-btn" type="button" class="btn-secondary">Open Downloads Folder</button>
+        </div>
+        <p id="queue-summary" class="queue-summary"></p>
+        <section id="jobs" class="jobs"></section>
+      </section>
+    </main>
+
+    <script src="/app.js"></script>
+  </body>
+</html>
