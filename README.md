@@ -2,6 +2,10 @@
 
 Desktop app to inspect a video webpage URL, choose a format, and download video with audio merged when needed.
 
+## Git Help
+- Project-specific Git notes: `docs/PROJECT_GIT_CHEATSHEET.md`
+- Reusable Git/GitHub reference: `docs/GITHUB_CHEATSHEET.md`
+
 ## Run in browser
 ```bash
 cd "/Volumes/The Black Box/ChatGPT Codex/universal-video-downloader"
