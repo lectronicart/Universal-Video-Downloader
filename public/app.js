@@ -149,7 +149,7 @@ function refreshAuthControlsVisibility() {
     authProfileEl.value = '';
     authProfileEl.placeholder = 'Not used for Safari';
   } else {
-    authProfileEl.placeholder = 'Profile 1';
+    authProfileEl.placeholder = 'Leave blank or use Default';
   }
 }
 
@@ -353,6 +353,26 @@ function renderErrorGroup(result) {
     createSummaryPill(result.hint ? 'Action available' : 'Retry needed', 'warning')
   );
 
+  if (result.sourceUrl) {
+    const openButton = document.createElement('button');
+    openButton.type = 'button';
+    openButton.className = 'btn-secondary';
+    openButton.textContent = 'Open URL in Chrome';
+    openButton.addEventListener('click', async () => {
+      openButton.disabled = true;
+      const originalLabel = openButton.textContent;
+      openButton.textContent = 'Opening...';
+
+      try {
+        await openUrlInBrowser(result.sourceUrl);
+      } finally {
+        openButton.disabled = false;
+        openButton.textContent = originalLabel;
+      }
+    });
+    summary.append(openButton);
+  }
+
   const errorBox = document.createElement('div');
   errorBox.className = 'group-error-box';
 
@@ -379,6 +399,21 @@ function renderErrorGroup(result) {
 
   group.append(head, summary, errorBox);
   return group;
+}
+
+async function openUrlInBrowser(url) {
+  const response = await fetch('/api/open-url', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ url }),
+  });
+
+  const data = await response.json();
+  if (!response.ok) {
+    throw new Error(formatApiError(data, 'Failed to open URL'));
+  }
+
+  setStatus(data.message || 'Opened URL in Chrome.', 'success');
 }
 
 function buildSuccessGroupSummary(result) {
@@ -507,7 +542,7 @@ async function queueDownloadEntry(entry, options = { silent: false }) {
     formatId: entry.select.value,
     vcodec: selectedOption?.dataset.vcodec || '',
     acodec: selectedOption?.dataset.acodec || '',
-    filename: String(entry.item.title || 'video').trim() || 'video',
+    filename: buildDownloadFilename(entry.item, entry.sourceUrl),
     title: entry.item.title || 'Untitled video',
     auth: getAuthPayload(),
   };
@@ -531,6 +566,26 @@ async function queueDownloadEntry(entry, options = { silent: false }) {
   }
 
   return data;
+}
+
+function buildDownloadFilename(item, sourceUrl) {
+  const base = String(item?.title || 'video').trim() || 'video';
+  const suffix = getSourceUrlSuffix(sourceUrl || item?.referer || item?.webpageUrl || '');
+  return suffix ? `${base}_${suffix}` : base;
+}
+
+function getSourceUrlSuffix(rawUrl) {
+  try {
+    const parsed = new URL(String(rawUrl || ''));
+    const md = String(parsed.searchParams.get('md') || '').trim();
+    if (md) return md.slice(0, 8);
+
+    const parts = parsed.pathname.split('/').filter(Boolean);
+    const last = parts[parts.length - 1] || '';
+    return last ? last.slice(0, 24) : '';
+  } catch {
+    return '';
+  }
 }
 
 function renderJobs(jobs) {

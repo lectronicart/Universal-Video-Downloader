@@ -25,6 +25,22 @@ const MAX_ANALYZE_CONCURRENCY = 4;
 const MAX_CONCURRENT_DOWNLOADS = clampInt(process.env.MAX_CONCURRENT_DOWNLOADS, 2, 1, 5);
 const AUTH_BROWSER_OPTIONS = new Set(['chrome', 'chromium', 'brave', 'edge', 'firefox', 'safari']);
 const CHROME_PROFILE_ROOT = path.join(os.homedir(), 'Library', 'Application Support', 'Google', 'Chrome');
+const CHROME_APP_PATH = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+const CHROME_PROFILE_SUBSET_FILES = ['Cookies', 'Cookies-journal', 'Preferences'];
+const CHROME_PROFILE_SUBSET_DIRS = ['Local Storage', 'Session Storage', 'IndexedDB', 'WebStorage'];
+const TOOL_PATH_DIRS = [
+  '/opt/homebrew/bin',
+  '/opt/homebrew/sbin',
+  '/usr/local/bin',
+  '/usr/local/sbin',
+  '/usr/bin',
+  '/bin',
+  '/usr/sbin',
+  '/sbin',
+];
+
+process.env.PATH = buildToolPath(process.env.PATH);
+const YT_DLP_BIN = resolveExecutablePath('YT_DLP_PATH', 'yt-dlp');
 
 ensureDir(DOWNLOADS_DIR);
 ensureDir(DATA_DIR);
@@ -63,6 +79,9 @@ const server = http.createServer(async (req, res) => {
   }
   if (req.method === 'POST' && parsed.pathname === '/api/open-downloads') {
     return handleOpenDownloads(res);
+  }
+  if (req.method === 'POST' && parsed.pathname === '/api/open-url') {
+    return handleOpenUrl(req, res);
   }
 
   const actionMatch = parsed.pathname.match(/^\/api\/jobs\/([^/]+)\/(pause|resume|cancel|retry|remove)$/);
@@ -227,27 +246,42 @@ async function analyzeUrlToPayload(inputUrl, authOptions) {
 }
 
 function buildAnalyzeErrorPayload(inputUrl, details, authOptions) {
+  const ytDlpMissingIssue = isYtDlpMissingError(details);
   const suggestAuth = shouldSuggestAuth(inputUrl, details, authOptions);
   const safariCookieIssue = isSafariCookieDbError(details);
   const chromeProfileIssue = isChromeProfileMissingError(details);
+  const skoolGenericRedirectIssue = isSkoolGenericRedirectError(details);
+  const chromeAppleEventsIssue = isChromeAppleScriptPermissionError(details);
   const availableChromeProfiles = chromeProfileIssue ? listChromeProfiles().join(', ') : '';
   const skoolFlowIssue = isSkoolUrl(inputUrl) && String(authOptions?.authMode || 'none') === 'browser';
 
   return {
-    error: chromeProfileIssue
+    error: ytDlpMissingIssue
+      ? 'Failed to analyze URL. yt-dlp was not found.'
+      : chromeProfileIssue
       ? 'Failed to analyze URL. Chrome profile was not found.'
       : safariCookieIssue
       ? 'Failed to analyze URL. Safari cookie access failed for this setup.'
+      : chromeAppleEventsIssue
+        ? 'Failed to analyze URL. Chrome blocked live tab extraction.'
+      : skoolGenericRedirectIssue
+        ? 'Failed to analyze URL. Chrome is not opening the requested Skool lesson.'
       : skoolFlowIssue
         ? 'Failed to analyze URL. Could not resolve a playable stream from this Skool page.'
       : suggestAuth
         ? 'Failed to analyze URL. This page likely needs your logged-in browser cookies.'
         : 'Failed to analyze URL. Ensure yt-dlp is installed and URL is supported.',
     details,
-    hint: chromeProfileIssue
+    hint: ytDlpMissingIssue
+      ? 'Install yt-dlp or set YT_DLP_PATH. The app also checks common Homebrew paths like /opt/homebrew/bin/yt-dlp.'
+      : chromeProfileIssue
       ? `Use Browser=Chrome and leave profile blank, or use "Default". Available profiles: ${availableChromeProfiles || 'Default'}.`
       : safariCookieIssue
       ? 'For Safari, leave Browser profile empty. If it still fails, switch browser to Chrome/Brave where you are logged in, then analyze again.'
+      : chromeAppleEventsIssue
+        ? 'In Chrome, enable View > Developer > Allow JavaScript from Apple Events, open the exact Skool lesson, then retry Analyze URL.'
+      : skoolGenericRedirectIssue
+        ? 'Click Open URL in Chrome, confirm the exact classroom lesson opens and plays without redirecting to About or Login, then retry Analyze URL.'
       : skoolFlowIssue
         ? 'Open the exact Skool lesson in Chrome while logged in, keep Browser=Chrome and profile blank, then click Analyze URL again.'
       : suggestAuth
@@ -328,6 +362,7 @@ async function handleEnqueueDownload(req, res) {
     json(res, 202, { ok: true, message: 'Download queued.', job: toPublicJob(job) });
   } catch (error) {
     const details = summarizeYtDlpError(error);
+    const ytDlpMissingIssue = isYtDlpMissingError(details);
     const suggestAuth = shouldSuggestAuth(inputUrl, details, authOptions);
     const safariCookieIssue = isSafariCookieDbError(details);
     const chromeProfileIssue = isChromeProfileMissingError(details);
@@ -335,7 +370,9 @@ async function handleEnqueueDownload(req, res) {
     const skoolFlowIssue = isSkoolUrl(inputUrl) && String(authOptions?.authMode || 'none') === 'browser';
 
     json(res, 500, {
-      error: chromeProfileIssue
+      error: ytDlpMissingIssue
+        ? 'Failed to queue download. yt-dlp was not found.'
+        : chromeProfileIssue
         ? 'Failed to queue download. Chrome profile was not found.'
         : safariCookieIssue
         ? 'Failed to queue download. Safari cookie access failed for this setup.'
@@ -345,7 +382,9 @@ async function handleEnqueueDownload(req, res) {
           ? 'Failed to queue download. This page likely needs your logged-in browser cookies.'
           : 'Failed to queue download.',
       details,
-      hint: chromeProfileIssue
+      hint: ytDlpMissingIssue
+        ? 'Install yt-dlp or set YT_DLP_PATH. The app also checks common Homebrew paths like /opt/homebrew/bin/yt-dlp.'
+        : chromeProfileIssue
         ? `Use Browser=Chrome and leave profile blank, or use "Default". Available profiles: ${availableChromeProfiles || 'Default'}.`
         : safariCookieIssue
         ? 'For Safari, leave Browser profile empty. If it still fails, switch browser to Chrome/Brave where you are logged in.'
@@ -364,6 +403,21 @@ async function handleOpenDownloads(res) {
     json(res, 200, { ok: true, message: 'Opened downloads folder.', path: DOWNLOADS_DIR });
   } catch (error) {
     json(res, 500, { error: 'Failed to open downloads folder.', details: String(error.message || error) });
+  }
+}
+
+async function handleOpenUrl(req, res) {
+  try {
+    const body = await readJsonBody(req);
+    const url = sanitizeUrl(body.url);
+    if (!url) {
+      return json(res, 400, { error: 'Please provide a valid URL.' });
+    }
+
+    await openExternalUrl(url);
+    json(res, 200, { ok: true, message: 'Opened URL in your browser.', url });
+  } catch (error) {
+    json(res, 500, { error: 'Failed to open URL.', details: String(error.message || error) });
   }
 }
 
@@ -570,7 +624,7 @@ function runYtDlpJson(
       ...buildYtDlpHeaderArgs(requestOptions),
       inputUrl,
     ];
-    const child = spawn('yt-dlp', args);
+    const child = spawn(YT_DLP_BIN, args);
     let stdout = '';
     let stderr = '';
 
@@ -647,7 +701,7 @@ function runSingleYtDlpDownload(job, formatSelector, onProgress, authOptions = j
       job.url,
     ];
 
-    const child = spawn('yt-dlp', args);
+    const child = spawn(YT_DLP_BIN, args);
     job.process = child;
     let stderr = '';
 
@@ -816,7 +870,10 @@ function shouldTrySkoolFallback(url, details, authOptions) {
     isUnsupportedUrlError(normalized) ||
     normalized.includes('unable to extract') ||
     normalized.includes('no video formats found') ||
-    normalized.includes('unsupported webpage')
+    normalized.includes('unsupported webpage') ||
+    normalized.includes('unable to download webpage') ||
+    normalized.includes('http error 403') ||
+    normalized.includes('forbidden')
   );
 }
 
@@ -835,7 +892,21 @@ async function analyzeSkoolViaFallback(skoolUrl, authOptions) {
   return info;
 }
 
-function extractSkoolPageData(skoolUrl, authOptions) {
+async function extractSkoolPageData(skoolUrl, authOptions) {
+  try {
+    return await extractSkoolPageDataViaYtDlpDump(skoolUrl, authOptions);
+  } catch (error) {
+    if (!canUseChromeHeadlessSkoolFallback(authOptions)) throw error;
+    try {
+      return await extractSkoolPageDataViaHeadlessChrome(skoolUrl, authOptions, error);
+    } catch (chromeError) {
+      if (!canUseLiveChromeSkoolFallback(authOptions)) throw chromeError;
+      return extractSkoolPageDataViaLiveChrome(skoolUrl, chromeError);
+    }
+  }
+}
+
+function extractSkoolPageDataViaYtDlpDump(skoolUrl, authOptions) {
   return new Promise((resolve, reject) => {
     const args = [
       '--no-warnings',
@@ -845,7 +916,7 @@ function extractSkoolPageData(skoolUrl, authOptions) {
       ...buildYtDlpAuthArgs(authOptions),
       skoolUrl,
     ];
-    const child = spawn('yt-dlp', args);
+    const child = spawn(YT_DLP_BIN, args);
     let output = '';
 
     child.stdout.on('data', (chunk) => {
@@ -865,7 +936,16 @@ function extractSkoolPageData(skoolUrl, authOptions) {
         const nextData = parsed.nextData;
         const pageProps = nextData?.props?.pageProps || {};
         const moduleId = getSkoolModuleIdFromUrl(skoolUrl);
-        const source = resolveSkoolSourceFromPageProps(pageProps, skoolUrl, moduleId);
+        if (moduleId && !isSkoolClassroomNextData(nextData, pageProps)) {
+          throw new Error('Skool redirected this lesson request to a generic group page instead of the classroom lesson. Confirm the Chrome profile is logged into Skool and can open the exact lesson URL.');
+        }
+        if (moduleId && !String(parsed.html || '').includes(moduleId)) {
+          throw new Error(`Skool page data did not include the requested lesson "${moduleId}". Confirm the Chrome profile is logged into Skool and can open the exact lesson URL.`);
+        }
+        const source = resolveSkoolSourceFromPageProps(pageProps, skoolUrl, moduleId, {
+          throwOnMissingModule: true,
+          allowUnmatchedCourseFallback: !moduleId,
+        });
         const courseTitle = String(pageProps?.course?.metadata?.title || pageProps?.renderData?.course?.metadata?.title || '').trim();
         const htmlTitle = extractHtmlTitle(parsed.html);
         resolve({
@@ -908,14 +988,461 @@ function parseNextDataFromDump(rawOutput) {
   return null;
 }
 
+function isSkoolClassroomNextData(nextData, pageProps) {
+  const page = String(nextData?.page || '').toLowerCase();
+  const route = String(pageProps?.settings?.mainMenuItem || '').toLowerCase();
+  return (
+    page.includes('classroom') ||
+    route === 'classroom' ||
+    pageProps?.settings?.courseRoute === true ||
+    Boolean(pageProps?.course || pageProps?.renderData?.course)
+  );
+}
+
 function extractHtmlTitle(html) {
   const match = String(html || '').match(/<title>([\s\S]*?)<\/title>/i);
   if (!match) return '';
   return String(match[1]).replace(/\s+/g, ' ').trim();
 }
 
+function canUseChromeHeadlessSkoolFallback(authOptions) {
+  const mode = String(authOptions?.authMode || 'none');
+  const browser = String(authOptions?.authBrowser || '').toLowerCase();
+  return (
+    process.platform === 'darwin' &&
+    mode === 'browser' &&
+    browser === 'chrome' &&
+    fs.existsSync(CHROME_APP_PATH) &&
+    fs.existsSync(CHROME_PROFILE_ROOT)
+  );
+}
+
+function canUseLiveChromeSkoolFallback(authOptions) {
+  const mode = String(authOptions?.authMode || 'none');
+  const browser = String(authOptions?.authBrowser || '').toLowerCase();
+  return process.platform === 'darwin' && mode === 'browser' && browser === 'chrome';
+}
+
+async function extractSkoolPageDataViaLiveChrome(skoolUrl, previousError) {
+  const moduleId = getSkoolModuleIdFromUrl(skoolUrl);
+  await openExternalUrl(skoolUrl);
+
+  const startedAt = Date.now();
+  let lastPayload = null;
+  let lastError = null;
+
+  while (Date.now() - startedAt < 30000) {
+    try {
+      const payload = await readSkoolPayloadFromLiveChrome(moduleId);
+      lastPayload = payload;
+
+      if (String(payload.href || '').includes('/login')) {
+        throw new Error('Chrome opened Skool login instead of the lesson. Log into Skool in Chrome, open the lesson, then retry.');
+      }
+
+      if (
+        isSkoolClassroomUrl(payload.href) &&
+        (!moduleId || payload.hasRequestedModuleId || payload.domCandidates?.length > 0)
+      ) {
+        const source = resolveSkoolSourceFromLiveChromePayload(payload, skoolUrl, moduleId);
+        if (source?.url) {
+          return {
+            resolvedUrl: source.url,
+            referer: source.referer || skoolUrl,
+            title: source.title || String(payload.title || '').trim() || 'Skool video',
+          };
+        }
+      }
+    } catch (error) {
+      lastError = error;
+      if (isChromeAppleScriptPermissionError(error)) throw error;
+    }
+
+    await delay(1000);
+  }
+
+  if (lastPayload && isSkoolClassroomUrl(lastPayload.href) && moduleId && !lastPayload.hasRequestedModuleId) {
+    throw new Error(`Chrome opened a Skool classroom page, but it did not include the requested lesson "${moduleId}". Confirm that exact lesson plays in Chrome, then retry.`);
+  }
+
+  const details = String(lastError?.message || previousError?.message || previousError || '').trim();
+  throw new Error(details || 'Could not read the Skool lesson from your live Chrome tab.');
+}
+
+function resolveSkoolSourceFromLiveChromePayload(payload, skoolUrl, moduleId) {
+  const pageProps = payload.pageProps || {};
+  try {
+    const source = resolveSkoolSourceFromPageProps(pageProps, skoolUrl, moduleId, {
+      throwOnMissingModule: false,
+      allowUnmatchedCourseFallback: false,
+    });
+    if (source?.url) return source;
+  } catch {
+    // Fall through to DOM candidates.
+  }
+
+  return resolveSkoolSourceFromDomCandidates(payload.domCandidates || [], skoolUrl);
+}
+
+async function readSkoolPayloadFromLiveChrome(moduleId) {
+  const js = buildLiveChromeSkoolExtractionJs(moduleId);
+  const script = [
+    'tell application "Google Chrome"',
+    '  activate',
+    '  if (count of windows) = 0 then make new window',
+    `  execute javascript ${JSON.stringify(js)} in active tab of front window`,
+    'end tell',
+  ].join('\n');
+
+  const output = await runOsascript(script);
+  try {
+    return JSON.parse(output || '{}');
+  } catch (error) {
+    throw new Error(`Could not parse Chrome tab data: ${error.message}`);
+  }
+}
+
+function buildLiveChromeSkoolExtractionJs(moduleId) {
+  return `(() => {
+    const requestedModuleId = ${JSON.stringify(moduleId || '')};
+    const el = document.getElementById('__NEXT_DATA__');
+    const nextData = el ? JSON.parse(el.textContent) : null;
+    const domCandidates = [];
+    const push = (value) => {
+      if (typeof value !== 'string') return;
+      const normalized = value.trim();
+      if (normalized) domCandidates.push(normalized);
+    };
+    for (const node of document.querySelectorAll('video, source, iframe, embed, a')) {
+      push(node.currentSrc);
+      push(node.src);
+      push(node.href);
+      push(node.getAttribute('src'));
+      push(node.getAttribute('href'));
+      push(node.getAttribute('data-src'));
+      push(node.getAttribute('data-url'));
+      push(node.getAttribute('data-playback-id'));
+      push(node.getAttribute('data-playback-token'));
+    }
+    for (const script of document.querySelectorAll('script')) {
+      const text = script.textContent || '';
+      if (/mux\\.com|playbackId|playback_id|m3u8/i.test(text)) {
+        push(text.slice(0, 200000));
+      }
+    }
+    return JSON.stringify({
+      href: location.href,
+      title: document.title || '',
+      ready: document.readyState,
+      pageProps: nextData?.props?.pageProps || null,
+      hasRequestedModuleId: requestedModuleId ? document.documentElement.outerHTML.includes(requestedModuleId) : true,
+      domCandidates: Array.from(new Set(domCandidates)).slice(0, 200)
+    });
+  })()`;
+}
+
+function runOsascript(script) {
+  return new Promise((resolve, reject) => {
+    const child = spawn('osascript', ['-e', script]);
+    let stdout = '';
+    let stderr = '';
+
+    child.stdout.on('data', (chunk) => {
+      stdout += chunk.toString();
+    });
+    child.stderr.on('data', (chunk) => {
+      stderr += chunk.toString();
+    });
+    child.on('error', (error) => reject(new Error(`Could not run AppleScript: ${error.message}`)));
+    child.on('close', (code) => {
+      if (code !== 0) return reject(new Error(stderr || `AppleScript exited with code ${code}`));
+      resolve(stdout.trim());
+    });
+  });
+}
+
+function isChromeAppleScriptPermissionError(error) {
+  const text = String(error?.message || error || '').toLowerCase();
+  return (
+    text.includes('not allowed to send keystrokes') ||
+    text.includes('not authorized to send apple events') ||
+    text.includes('execute javascript') ||
+    text.includes('javascript from apple events')
+  );
+}
+
+async function extractSkoolPageDataViaHeadlessChrome(skoolUrl, authOptions, previousError) {
+  const profileName = sanitizeAuthProfile(authOptions?.authProfile || '') || 'Default';
+  const sourceProfileDir = path.join(CHROME_PROFILE_ROOT, profileName);
+  const localStatePath = path.join(CHROME_PROFILE_ROOT, 'Local State');
+
+  if (!fs.existsSync(sourceProfileDir)) {
+    throw previousError || new Error(`Chrome profile "${profileName}" was not found.`);
+  }
+  if (!fs.existsSync(localStatePath)) {
+    throw previousError || new Error('Chrome Local State was not found.');
+  }
+
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'uvd-chrome-profile-'));
+  const tempProfileDir = path.join(tempRoot, profileName);
+  let chromeProcess = null;
+  let cdpClient = null;
+
+  try {
+    fs.mkdirSync(tempProfileDir, { recursive: true });
+    fs.cpSync(localStatePath, path.join(tempRoot, 'Local State'));
+
+    for (const name of CHROME_PROFILE_SUBSET_FILES) {
+      const src = path.join(sourceProfileDir, name);
+      if (fs.existsSync(src)) fs.cpSync(src, path.join(tempProfileDir, name));
+    }
+    for (const name of CHROME_PROFILE_SUBSET_DIRS) {
+      const src = path.join(sourceProfileDir, name);
+      if (fs.existsSync(src)) fs.cpSync(src, path.join(tempProfileDir, name), { recursive: true });
+    }
+
+    const port = await getAvailableTcpPort();
+    chromeProcess = spawn(
+      CHROME_APP_PATH,
+      [
+        '--headless=new',
+        '--disable-gpu',
+        '--no-first-run',
+        '--no-default-browser-check',
+        `--user-data-dir=${tempRoot}`,
+        `--profile-directory=${profileName}`,
+        `--remote-debugging-port=${port}`,
+        'about:blank',
+      ],
+      { stdio: ['ignore', 'ignore', 'pipe'] }
+    );
+
+    let stderr = '';
+    chromeProcess.stderr.on('data', (chunk) => {
+      stderr += chunk.toString();
+    });
+
+    await waitForChromeDevTools(port, 15000);
+    const targetResponse = await fetch(`http://127.0.0.1:${port}/json/new?${encodeURIComponent('about:blank')}`, {
+      method: 'PUT',
+    });
+    if (!targetResponse.ok) {
+      throw new Error(`Chrome DevTools could not create a page target (HTTP ${targetResponse.status}).`);
+    }
+    const target = await targetResponse.json();
+
+    cdpClient = await createCdpClient(target.webSocketDebuggerUrl);
+    await cdpClient.send('Page.enable');
+    await cdpClient.send('Runtime.enable');
+    await cdpClient.send('Page.navigate', { url: skoolUrl });
+    await waitForSkoolNextData(cdpClient, 15000);
+    await waitForSkoolPlayableDom(cdpClient, 8000);
+
+    const payloadJson = await evaluateInPage(
+      cdpClient,
+      `(() => {
+        const el = document.getElementById('__NEXT_DATA__');
+        const nextData = el ? JSON.parse(el.textContent) : null;
+        const domCandidates = [];
+        const push = (value) => {
+          if (typeof value !== 'string') return;
+          const normalized = value.trim();
+          if (normalized) domCandidates.push(normalized);
+        };
+        for (const node of document.querySelectorAll('video, source, iframe, embed, a')) {
+          push(node.currentSrc);
+          push(node.src);
+          push(node.href);
+          push(node.getAttribute('src'));
+          push(node.getAttribute('href'));
+          push(node.getAttribute('data-src'));
+          push(node.getAttribute('data-url'));
+          push(node.getAttribute('data-playback-id'));
+          push(node.getAttribute('data-playback-token'));
+        }
+        for (const script of document.querySelectorAll('script')) {
+          const text = script.textContent || '';
+          if (/mux\\.com|playbackId|playback_id|m3u8/i.test(text)) {
+            push(text.slice(0, 200000));
+          }
+        }
+        return JSON.stringify({
+          href: location.href,
+          title: document.title || '',
+          pageProps: nextData?.props?.pageProps || null,
+          hasRequestedModuleId: ${JSON.stringify(getSkoolModuleIdFromUrl(skoolUrl))} ? document.documentElement.outerHTML.includes(${JSON.stringify(getSkoolModuleIdFromUrl(skoolUrl))}) : true,
+          domCandidates: Array.from(new Set(domCandidates)).slice(0, 200)
+        });
+      })()`
+    );
+    const payload = JSON.parse(payloadJson || '{}');
+
+    if (String(payload.href || '').includes('/login')) {
+      throw new Error('Chrome session opened Skool login instead of the lesson. Open the exact lesson in Chrome while logged in, then retry.');
+    }
+    if (isSkoolClassroomUrl(skoolUrl) && !isSkoolClassroomUrl(payload.href)) {
+      throw new Error('Chrome session opened a generic Skool page instead of the classroom lesson. Open the exact lesson in Chrome while logged in, then retry.');
+    }
+
+    const pageProps = payload.pageProps || {};
+    const moduleId = getSkoolModuleIdFromUrl(skoolUrl);
+    let source = null;
+    let pagePropsError = null;
+    try {
+      source = resolveSkoolSourceFromPageProps(pageProps, skoolUrl, moduleId, {
+        throwOnMissingModule: false,
+        allowUnmatchedCourseFallback: false,
+      });
+    } catch (error) {
+      pagePropsError = error;
+    }
+    if (!source?.url && moduleId && !payload.hasRequestedModuleId) {
+      throw new Error(`Rendered Skool page did not include the requested lesson "${moduleId}". Open the exact lesson in Chrome while logged in, then retry.`);
+    }
+    if (!source?.url) {
+      source = resolveSkoolSourceFromDomCandidates(payload.domCandidates || [], skoolUrl);
+    }
+    if (!source?.url && pagePropsError) throw pagePropsError;
+    if (!source?.url) {
+      throw new Error('Skool page did not expose a playable video URL after rendering in Chrome. Open the exact lesson while logged in, then retry.');
+    }
+    return {
+      resolvedUrl: source.url,
+      referer: source.referer || null,
+      title: source.title || String(payload.title || '').trim() || 'Skool video',
+    };
+  } catch (error) {
+    if (previousError && String(error?.message || '').startsWith('Chrome session opened Skool login')) {
+      throw error;
+    }
+    const details = String(error?.message || error || '').trim();
+    const previousDetails = summarizeYtDlpError(previousError);
+    throw new Error(details || previousDetails || 'Failed to read Skool page data from Chrome.');
+  } finally {
+    if (cdpClient) {
+      try {
+        await cdpClient.close();
+      } catch {}
+    }
+    if (chromeProcess && !chromeProcess.killed) {
+      chromeProcess.kill('SIGTERM');
+    }
+    try {
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    } catch {}
+  }
+}
+
 function buildMuxPlaybackUrl(playbackId, playbackToken) {
-  return `https://stream.mux.com/${playbackId}.m3u8?token=${playbackToken}`;
+  const token = String(playbackToken || '').trim();
+  return `https://stream.mux.com/${playbackId}.m3u8${token ? `?token=${token}` : ''}`;
+}
+
+function resolveSkoolSourceFromDomCandidates(candidates, skoolUrl) {
+  const values = Array.isArray(candidates) ? candidates : [];
+  const directUrls = [];
+
+  for (const candidate of values) {
+    const text = String(candidate || '').trim();
+    if (!text) continue;
+
+    const muxFromText = extractMuxStreamUrlFromText(text);
+    if (muxFromText) {
+      return {
+        url: muxFromText,
+        referer: skoolUrl,
+        title: '',
+      };
+    }
+
+    for (const url of extractHttpUrlsFromText(text)) {
+      directUrls.push(url);
+    }
+  }
+
+  for (const url of directUrls) {
+    const muxUrl = normalizeMuxUrl(url);
+    if (muxUrl) {
+      return {
+        url: muxUrl,
+        referer: skoolUrl,
+        title: '',
+      };
+    }
+  }
+
+  for (const url of directUrls) {
+    const normalized = sanitizeUrl(url);
+    if (!normalized || isSkoolUrl(normalized)) continue;
+    if (isLikelyPlayableVideoUrl(normalized)) {
+      return {
+        url: normalized,
+        referer: skoolUrl,
+        title: '',
+      };
+    }
+  }
+
+  return null;
+}
+
+function extractMuxStreamUrlFromText(text) {
+  const directMux = String(text || '').match(/https?:\/\/stream\.mux\.com\/[A-Za-z0-9._-]+\.m3u8(?:\?[^"'<>\s\\]+)?/i);
+  if (directMux) return sanitizeUrl(directMux[0]);
+
+  for (const url of extractHttpUrlsFromText(text)) {
+    const muxUrl = normalizeMuxUrl(url);
+    if (muxUrl) return muxUrl;
+  }
+
+  const playbackMatch = String(text || '').match(/["'](?:playbackId|muxPlaybackId|muxPlaybackID|playback_id)["']\s*:\s*["']([^"']+)["']/i);
+  if (!playbackMatch) return null;
+
+  const tokenMatch = String(text || '').match(/["'](?:playbackToken|signedPlaybackToken|muxPlaybackToken|playback_token|token)["']\s*:\s*["']([^"']+)["']/i);
+  return buildMuxPlaybackUrl(playbackMatch[1], tokenMatch ? tokenMatch[1] : '');
+}
+
+function extractHttpUrlsFromText(text) {
+  const matches = String(text || '').match(/https?:\/\/[^\s"'<>\\]+/gi) || [];
+  return matches
+    .map((value) => sanitizeUrl(value.replace(/[),.;\]]+$/g, '')))
+    .filter(Boolean);
+}
+
+function normalizeMuxUrl(rawUrl) {
+  const normalized = sanitizeUrl(String(rawUrl || ''));
+  if (!normalized) return null;
+
+  try {
+    const parsed = new URL(normalized);
+    const host = parsed.hostname.toLowerCase();
+    const playbackId = parsed.pathname.split('/').filter(Boolean)[0] || '';
+    if (!playbackId) return null;
+
+    if (host === 'stream.mux.com' && parsed.pathname.toLowerCase().endsWith('.m3u8')) {
+      return parsed.toString();
+    }
+
+    if (host === 'iframe.mux.com' || host === 'player.mux.com') {
+      return buildMuxPlaybackUrl(playbackId.replace(/\.m3u8$/i, ''), parsed.searchParams.get('token') || '');
+    }
+  } catch {
+    return null;
+  }
+
+  return null;
+}
+
+function isLikelyPlayableVideoUrl(url) {
+  const text = String(url || '').toLowerCase();
+  return (
+    text.includes('.m3u8') ||
+    text.includes('.mp4') ||
+    text.includes('.webm') ||
+    text.includes('youtube.com/watch') ||
+    text.includes('youtu.be/') ||
+    text.includes('vimeo.com/')
+  );
 }
 
 function getSkoolModuleIdFromUrl(skoolUrl) {
@@ -929,13 +1456,13 @@ function getSkoolModuleIdFromUrl(skoolUrl) {
   }
 }
 
-function resolveSkoolSourceFromPageProps(pageProps, skoolUrl, moduleId) {
-  const video = pageProps?.video || {};
-  const playbackId = String(video.playbackId || '').trim();
-  const playbackToken = String(video.playbackToken || '').trim();
-  if (playbackId && playbackToken) {
+function resolveSkoolSourceFromPageProps(pageProps, skoolUrl, moduleId, options = {}) {
+  const throwOnMissingModule = options.throwOnMissingModule !== false;
+  const allowUnmatchedCourseFallback = options.allowUnmatchedCourseFallback !== false;
+  const pageVideoUrl = buildSkoolMuxPlaybackUrlFromNode(pageProps?.video);
+  if (pageVideoUrl) {
     return {
-      url: buildMuxPlaybackUrl(playbackId, playbackToken),
+      url: pageVideoUrl,
       referer: skoolUrl,
       title: '',
     };
@@ -943,16 +1470,20 @@ function resolveSkoolSourceFromPageProps(pageProps, skoolUrl, moduleId) {
 
   const treeRoot = pageProps?.renderData?.course || pageProps?.course || pageProps;
   const selectedModule = moduleId ? findSkoolModuleNode(treeRoot, moduleId) : null;
-  if (moduleId && !selectedModule) {
+  if (moduleId && !selectedModule && throwOnMissingModule) {
     throw new Error(`Skool lesson "${moduleId}" was not found in page metadata. Open that exact lesson while logged in, then retry.`);
   }
 
-  const fallbackModule = selectedModule || findFirstSkoolModuleWithVideoLink(treeRoot);
-  const externalUrl = fallbackModule ? extractSkoolVideoLink(fallbackModule) : null;
-  if (externalUrl) {
+  const fallbackModule = selectedModule
+    ? findFirstSkoolModuleWithPlayableSource(selectedModule)
+    : allowUnmatchedCourseFallback
+      ? findFirstSkoolModuleWithPlayableSource(treeRoot)
+      : null;
+  const playableSource = fallbackModule ? extractSkoolPlayableSource(fallbackModule, skoolUrl) : null;
+  if (playableSource?.url) {
     return {
-      url: externalUrl,
-      referer: null,
+      url: playableSource.url,
+      referer: playableSource.referer || null,
       title: extractSkoolNodeTitle(fallbackModule),
     };
   }
@@ -962,16 +1493,17 @@ function resolveSkoolSourceFromPageProps(pageProps, skoolUrl, moduleId) {
 
 function findSkoolModuleNode(root, moduleId) {
   if (!moduleId) return null;
+  const normalizedModuleId = String(moduleId || '').trim();
   return findDeepObject(root, (node) => {
     if (!node || typeof node !== 'object' || Array.isArray(node)) return false;
-    return String(node.id || '').trim() === moduleId;
+    return getSkoolNodeIdentifierCandidates(node).some((candidate) => candidate === normalizedModuleId);
   });
 }
 
-function findFirstSkoolModuleWithVideoLink(root) {
+function findFirstSkoolModuleWithPlayableSource(root) {
   return findDeepObject(root, (node) => {
     if (!node || typeof node !== 'object' || Array.isArray(node)) return false;
-    return Boolean(extractSkoolVideoLink(node));
+    return Boolean(extractSkoolPlayableSource(node, null));
   });
 }
 
@@ -1002,6 +1534,98 @@ function findDeepObject(root, predicate) {
   return null;
 }
 
+function getSkoolNodeIdentifierCandidates(node) {
+  const candidates = [
+    node?.id,
+    node?._id,
+    node?.uid,
+    node?.uuid,
+    node?.moduleId,
+    node?.lessonId,
+    node?.postId,
+    node?.hash,
+    node?.slug,
+    node?.metadata?.id,
+    node?.metadata?._id,
+    node?.metadata?.moduleId,
+    node?.metadata?.lessonId,
+    node?.metadata?.hash,
+    node?.metadata?.slug,
+    node?.course?.id,
+    node?.course?.metadata?.id,
+    node?.course?.metadata?.moduleId,
+    node?.course?.metadata?.lessonId,
+  ];
+
+  const normalized = [];
+  for (const candidate of candidates) {
+    const value = String(candidate || '').trim();
+    if (value) normalized.push(value);
+  }
+
+  return normalized;
+}
+
+function extractSkoolPlayableSource(node, skoolUrl) {
+  const muxUrl = buildSkoolMuxPlaybackUrlFromNode(node);
+  if (muxUrl) {
+    return {
+      url: muxUrl,
+      referer: skoolUrl || null,
+    };
+  }
+
+  const externalUrl = extractSkoolVideoLink(node);
+  if (externalUrl) {
+    return {
+      url: externalUrl,
+      referer: null,
+    };
+  }
+
+  return null;
+}
+
+function buildSkoolMuxPlaybackUrlFromNode(node) {
+  if (!node || typeof node !== 'object') return null;
+
+  const playbackHolders = [
+    node,
+    node.video,
+    node.asset,
+    node.media,
+    node.lesson,
+    node.metadata,
+    node.course?.metadata,
+    node.metadata?.video,
+    node.metadata?.asset,
+    node.course?.metadata?.video,
+    node.course?.metadata?.asset,
+  ];
+
+  for (const holder of playbackHolders) {
+    if (!holder || typeof holder !== 'object') continue;
+    const playbackId = String(
+      holder.playbackId ||
+      holder.muxPlaybackId ||
+      holder.muxPlaybackID ||
+      holder.playback_id ||
+      ''
+    ).trim();
+    const playbackToken = String(
+      holder.playbackToken ||
+      holder.signedPlaybackToken ||
+      holder.muxPlaybackToken ||
+      holder.playback_token ||
+      holder.token ||
+      ''
+    ).trim();
+    if (playbackId) return buildMuxPlaybackUrl(playbackId, playbackToken);
+  }
+
+  return null;
+}
+
 function extractSkoolVideoLink(node) {
   const directCandidates = [
     node?.course?.metadata?.videoLink,
@@ -1010,7 +1634,17 @@ function extractSkoolVideoLink(node) {
     node?.course?.metadata?.videoUrl,
     node?.metadata?.videoUrl,
     node?.video?.url,
+    node?.video?.src,
+    node?.video?.hlsUrl,
+    node?.video?.hls_url,
+    node?.video?.playbackUrl,
+    node?.video?.playback_url,
     node?.asset?.url,
+    node?.asset?.src,
+    node?.asset?.hlsUrl,
+    node?.asset?.hls_url,
+    node?.asset?.playbackUrl,
+    node?.asset?.playback_url,
   ];
 
   for (const candidate of directCandidates) {
@@ -1085,6 +1719,15 @@ function isSkoolUrl(url) {
   }
 }
 
+function isSkoolClassroomUrl(url) {
+  try {
+    const parsed = new URL(String(url || ''));
+    return isSkoolUrl(parsed.toString()) && parsed.pathname.includes('/classroom/');
+  } catch {
+    return false;
+  }
+}
+
 function isYouTubeUrl(url) {
   try {
     const host = new URL(String(url || '')).hostname.toLowerCase();
@@ -1141,10 +1784,200 @@ function sanitizeAuthProfile(raw) {
   return String(raw || '').replace(/[\r\n]/g, ' ').trim().slice(0, 120);
 }
 
+function getAvailableTcpPort() {
+  return new Promise((resolve, reject) => {
+    const net = require('net');
+    const server = net.createServer();
+    server.unref();
+    server.on('error', reject);
+    server.listen(0, HOST, () => {
+      const address = server.address();
+      server.close((closeError) => {
+        if (closeError) return reject(closeError);
+        if (!address || typeof address === 'string') {
+          return reject(new Error('Could not reserve a local Chrome debugging port.'));
+        }
+        resolve(address.port);
+      });
+    });
+  });
+}
+
+async function waitForChromeDevTools(port, timeoutMs) {
+  const startedAt = Date.now();
+  let lastError = null;
+
+  while (Date.now() - startedAt < timeoutMs) {
+    try {
+      const response = await fetch(`http://127.0.0.1:${port}/json/version`);
+      if (response.ok) return;
+      lastError = new Error(`Chrome DevTools returned HTTP ${response.status}`);
+    } catch (error) {
+      lastError = error;
+    }
+    await delay(250);
+  }
+
+  throw lastError || new Error('Timed out waiting for Chrome DevTools.');
+}
+
+function createCdpClient(webSocketUrl) {
+  return new Promise((resolve, reject) => {
+    if (typeof WebSocket !== 'function') {
+      reject(new Error('WebSocket is not available in this Node runtime.'));
+      return;
+    }
+
+    const socket = new WebSocket(webSocketUrl);
+    const pending = new Map();
+    let nextId = 0;
+
+    socket.addEventListener('message', (event) => {
+      const payload = JSON.parse(String(event.data || '{}'));
+      if (!payload.id || !pending.has(payload.id)) return;
+      const handlers = pending.get(payload.id);
+      pending.delete(payload.id);
+      if (payload.error) {
+        handlers.reject(new Error(payload.error.message || JSON.stringify(payload.error)));
+      } else {
+        handlers.resolve(payload.result || {});
+      }
+    });
+
+    socket.addEventListener('error', (event) => {
+      reject(new Error(`Chrome DevTools WebSocket failed: ${String(event.message || 'unknown error')}`));
+    });
+
+    socket.addEventListener('open', () => {
+      resolve({
+        send(method, params = {}) {
+          return new Promise((sendResolve, sendReject) => {
+            const id = ++nextId;
+            pending.set(id, { resolve: sendResolve, reject: sendReject });
+            socket.send(JSON.stringify({ id, method, params }));
+          });
+        },
+        close() {
+          return new Promise((closeResolve) => {
+            if (socket.readyState >= WebSocket.CLOSING) return closeResolve();
+            socket.addEventListener('close', () => closeResolve(), { once: true });
+            socket.close();
+          });
+        },
+      });
+    }, { once: true });
+  });
+}
+
+async function waitForSkoolNextData(cdpClient, timeoutMs) {
+  const startedAt = Date.now();
+  while (Date.now() - startedAt < timeoutMs) {
+    try {
+      const stateJson = await evaluateInPage(
+        cdpClient,
+        `JSON.stringify({
+          href: location.href,
+          ready: document.readyState,
+          hasNext: !!document.getElementById('__NEXT_DATA__')
+        })`
+      );
+      const state = JSON.parse(stateJson || '{}');
+      if (state.ready === 'complete' && (state.hasNext || String(state.href || '').includes('/login'))) {
+        return;
+      }
+    } catch {
+      // keep polling until the page settles
+    }
+    await delay(500);
+  }
+
+  throw new Error('Timed out waiting for Skool page data in Chrome.');
+}
+
+async function waitForSkoolPlayableDom(cdpClient, timeoutMs) {
+  const startedAt = Date.now();
+  while (Date.now() - startedAt < timeoutMs) {
+    try {
+      const stateJson = await evaluateInPage(
+        cdpClient,
+        `(() => {
+          const values = [];
+          const push = (value) => {
+            if (typeof value === 'string' && value.trim()) values.push(value.trim());
+          };
+          for (const node of document.querySelectorAll('video, source, iframe, embed')) {
+            push(node.currentSrc);
+            push(node.src);
+            push(node.getAttribute('src'));
+            push(node.getAttribute('data-src'));
+            push(node.getAttribute('data-url'));
+            push(node.getAttribute('data-playback-id'));
+          }
+          return JSON.stringify({
+            hasCandidate: values.some((value) => /mux\\.com|\\.m3u8|\\.mp4|youtube\\.com|youtu\\.be|vimeo\\.com/i.test(value)),
+            ready: document.readyState
+          });
+        })()`
+      );
+      const state = JSON.parse(stateJson || '{}');
+      if (state.hasCandidate) return;
+      if (state.ready === 'complete' && Date.now() - startedAt > 2500) return;
+    } catch {
+      // The page can re-render while we poll. Try again until timeout.
+    }
+    await delay(500);
+  }
+}
+
+async function evaluateInPage(cdpClient, expression) {
+  const result = await cdpClient.send('Runtime.evaluate', {
+    expression,
+    returnByValue: true,
+  });
+  if (result?.exceptionDetails) {
+    throw new Error('Chrome page evaluation failed.');
+  }
+  return result?.result?.value || '';
+}
+
+function delay(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function buildToolPath(currentPath) {
+  const segments = String(currentPath || '')
+    .split(path.delimiter)
+    .map((segment) => segment.trim())
+    .filter(Boolean);
+
+  for (const dir of TOOL_PATH_DIRS) {
+    if (fs.existsSync(dir) && !segments.includes(dir)) segments.push(dir);
+  }
+
+  return segments.join(path.delimiter);
+}
+
+function resolveExecutablePath(envVarName, executableName) {
+  const configuredPath = String(process.env[envVarName] || '').trim();
+  if (configuredPath) return configuredPath;
+
+  for (const dir of TOOL_PATH_DIRS) {
+    const candidate = path.join(dir, executableName);
+    if (fs.existsSync(candidate)) return candidate;
+  }
+
+  return executableName;
+}
+
 function summarizeYtDlpError(error) {
   const text = String(error?.message || error || '').trim();
   const firstLine = text.split('\n').map((line) => line.trim()).find(Boolean) || 'Unknown error.';
   return firstLine.slice(0, 300);
+}
+
+function isYtDlpMissingError(details) {
+  const text = String(details || '').toLowerCase();
+  return text.includes('could not start yt-dlp') && (text.includes('enoent') || text.includes('no such file'));
 }
 
 function isSafariCookieDbError(details) {
@@ -1154,6 +1987,16 @@ function isSafariCookieDbError(details) {
 function isChromeProfileMissingError(details) {
   const text = String(details || '').toLowerCase();
   return text.includes('could not find chrome cookies database');
+}
+
+function isSkoolGenericRedirectError(details) {
+  const text = String(details || '').toLowerCase();
+  return (
+    text.includes('generic skool page') ||
+    text.includes('generic group page') ||
+    text.includes('instead of the classroom lesson') ||
+    text.includes('did not include the requested lesson')
+  );
 }
 
 function listChromeProfiles() {
@@ -1534,6 +2377,26 @@ function openDirectory(targetDir) {
 
     const child = spawn(command, args, { stdio: 'ignore', detached: true });
     child.once('error', (err) => reject(new Error(`Could not open folder: ${err.message}`)));
+    child.once('spawn', () => {
+      child.unref();
+      resolve();
+    });
+  });
+}
+
+function openExternalUrl(url) {
+  return new Promise((resolve, reject) => {
+    const args = process.platform === 'darwin'
+      ? ['-a', 'Google Chrome', url]
+      : [url];
+    const command = process.platform === 'darwin'
+      ? 'open'
+      : process.platform === 'win32'
+        ? 'explorer'
+        : 'xdg-open';
+
+    const child = spawn(command, args, { stdio: 'ignore', detached: true });
+    child.once('error', (err) => reject(new Error(`Could not open URL: ${err.message}`)));
     child.once('spawn', () => {
       child.unref();
       resolve();

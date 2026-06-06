@@ -1,4 +1,6 @@
 const { app, BrowserWindow, dialog } = require('electron');
+const fs = require('fs');
+const os = require('os');
 const path = require('path');
 
 const APP_NAME = 'Universal Video Downloader';
@@ -7,9 +9,23 @@ const EXTERNAL_APP_URL = typeof process.env.APP_URL === 'string' && process.env.
   : null;
 const SERVER_PATH = path.join(__dirname, '..', 'server.js');
 const WINDOW_BG = '#0f172a';
-const SESSION_DATA_PATH = path.join(app.getPath('userData'), 'session');
+const LOAD_RETRY_DELAYS_MS = [250, 750, 1500, 2500, 4000];
+const PERSISTENT_DATA_PATH = process.env.APP_PERSISTENT_DATA_DIR ||
+  path.join(app.getPath('appData'), 'universal-video-downloader');
+const USER_DATA_PATH = process.env.APP_USER_DATA_DIR ||
+  path.join(os.tmpdir(), 'universal-video-downloader-user-data', String(process.pid));
+const SESSION_DATA_PATH = process.env.APP_SESSION_DATA_DIR ||
+  path.join(USER_DATA_PATH, 'session');
 
+fs.mkdirSync(PERSISTENT_DATA_PATH, { recursive: true });
+fs.mkdirSync(USER_DATA_PATH, { recursive: true });
+fs.mkdirSync(SESSION_DATA_PATH, { recursive: true });
+app.setPath('userData', USER_DATA_PATH);
 app.setPath('sessionData', SESSION_DATA_PATH);
+app.commandLine.appendSwitch('disable-gpu');
+app.commandLine.appendSwitch('disable-gpu-compositing');
+app.commandLine.appendSwitch('disable-software-rasterizer');
+app.commandLine.appendSwitch('disable-http-cache');
 
 let embeddedServer = null;
 let currentAppUrl = EXTERNAL_APP_URL;
@@ -104,13 +120,56 @@ function showStartupError(win, title, details) {
   dialog.showErrorBox(title, details);
 }
 
+function isAppUrl(url) {
+  if (!url || !currentAppUrl) return false;
+  try {
+    const parsed = new URL(url);
+    const current = new URL(currentAppUrl);
+    return parsed.origin === current.origin;
+  } catch {
+    return false;
+  }
+}
+
+function scheduleAppReload(win, reason) {
+  if (!win || win.isDestroyed() || !currentAppUrl) return false;
+
+  win.__appLoadRetryCount = Number(win.__appLoadRetryCount || 0);
+  if (win.__appLoadRetryCount >= LOAD_RETRY_DELAYS_MS.length) return false;
+
+  const delay = LOAD_RETRY_DELAYS_MS[win.__appLoadRetryCount];
+  win.__appLoadRetryCount += 1;
+  console.warn(`Retrying app load in ${delay}ms: ${reason}`);
+
+  setTimeout(() => {
+    if (!win.isDestroyed()) loadAppUrl(win, currentAppUrl);
+  }, delay);
+
+  return true;
+}
+
+function loadAppUrl(win, appUrl) {
+  return win.loadURL(appUrl).catch((error) => {
+    const details = error.message || String(error);
+    if (scheduleAppReload(win, details)) return;
+    showStartupError(win, 'App content failed to load', details);
+  });
+}
+
 function attachWindowDiagnostics(win) {
   win.webContents.on('did-finish-load', () => {
     console.log(`Renderer loaded: ${win.webContents.getURL()}`);
+    if (isAppUrl(win.webContents.getURL())) {
+      win.__appLoadRetryCount = 0;
+      if (!win.isVisible()) win.show();
+    }
   });
 
   win.webContents.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
     if (!isMainFrame) return;
+    if (errorCode !== -3 && isAppUrl(validatedURL) && scheduleAppReload(win, `${errorCode}: ${errorDescription}`)) {
+      return;
+    }
     showStartupError(
       win,
       'App content failed to load',
@@ -119,6 +178,9 @@ function attachWindowDiagnostics(win) {
   });
 
   win.webContents.on('render-process-gone', (_event, details) => {
+    if (scheduleAppReload(win, `Renderer ${details?.reason || 'exited'} (${details?.exitCode ?? 'unknown'})`)) {
+      return;
+    }
     showStartupError(
       win,
       'Renderer process exited',
@@ -149,9 +211,7 @@ function createWindow(appUrl) {
 
   attachWindowDiagnostics(win);
   win.once('ready-to-show', () => win.show());
-  win.loadURL(appUrl).catch((error) => {
-    showStartupError(win, 'App content failed to load', error.message || String(error));
-  });
+  loadAppUrl(win, appUrl);
   return win;
 }
 
@@ -166,7 +226,7 @@ function resolveServerUrl(server) {
 function startEmbeddedServer() {
   return new Promise((resolve, reject) => {
     try {
-      const storageRoot = path.join(app.getPath('userData'), 'runtime');
+      const storageRoot = path.join(PERSISTENT_DATA_PATH, 'runtime');
       process.env.APP_STORAGE_DIR = storageRoot;
       process.env.APP_DATA_DIR = path.join(storageRoot, 'data');
       process.env.APP_UPLOADS_DIR = path.join(storageRoot, 'uploads');
